@@ -54,7 +54,21 @@ DB_PATH = os.environ.get("DB_PATH", "mindstudio.db")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 DASHBOARD_PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
 # Admin = deko-team.aternos.me egasi (Telegram ID). Kerak bo'lsa ADMIN_TELEGRAM_ID bilan almashtiring.
-ADMIN_ID = int(os.environ.get("ADMIN_TELEGRAM_ID", "8354817361"))
+def _parse_admin_ids(raw):
+    ids = []
+    for part in re.split(r"[,\s;]+", raw or ""):
+        if part.strip().isdigit() and int(part) not in ids:
+            ids.append(int(part))
+    return ids
+
+
+# Bir nechta admin: ADMIN_TELEGRAM_ID="8354817361,8937233956" (vergul bilan). Birinchisi asosiy admin.
+ADMIN_IDS = _parse_admin_ids(os.environ.get("ADMIN_TELEGRAM_ID", "")) or [8354817361, 8937233956]
+ADMIN_ID = ADMIN_IDS[0]
+
+
+def is_admin(uid):
+    return uid in ADMIN_IDS
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
@@ -170,7 +184,7 @@ def upsert_user(tg_id, username, first_name):
 
 def is_banned(tg_id):
     r = db.one("SELECT banned FROM users WHERE tg_id=?", (tg_id,))
-    return bool(r and r["banned"]) and tg_id != ADMIN_ID
+    return bool(r and r["banned"]) and not is_admin(tg_id)
 
 
 def get_bot(bot_id):
@@ -246,11 +260,11 @@ def charge(uid, amount, reason):
 
 def billing_ok(b):
     """Bot ishlashi uchun to'lov bormi: admin bepul, to'langan (hali boshlanmagan) yoki muddat tugamagan."""
-    return b["owner_id"] == ADMIN_ID or bool(b.get("credit")) or bool(b.get("expires_at") and b["expires_at"] > time.time())
+    return is_admin(b["owner_id"]) or bool(b.get("credit")) or bool(b.get("expires_at") and b["expires_at"] > time.time())
 
 
 def exp_line(b):
-    if b["owner_id"] == ADMIN_ID:
+    if is_admin(b["owner_id"]):
         return "♾ Muddat: cheksiz (admin)"
     if b.get("credit"):
         return f"⏳ Muddat: serverga ulangach {BOT_DAYS} kun boshlanadi"
@@ -262,7 +276,7 @@ def exp_line(b):
 def refund_pending(bot_id):
     """To'langan, lekin hech qachon ulanmagan hafta uchun pulni qaytaradi. Qaytarilgan summani beradi."""
     b = get_bot(bot_id)
-    if not b or b["owner_id"] == ADMIN_ID:
+    if not b or is_admin(b["owner_id"]):
         return 0
     if db.execute_rc("UPDATE bots SET credit=0, exp_notified=1 WHERE id=? AND credit=1", (bot_id,)):
         add_balance(b["owner_id"], BOT_PRICE, f"refund:bot:{bot_id}")
@@ -1033,7 +1047,7 @@ esc = html.escape
 
 def main_menu(uid):
     rows = [[B_NEW], [B_MY, B_BAL], [B_SET, B_HELP], [B_ABOUT]]
-    if uid == ADMIN_ID:
+    if is_admin(uid):
         rows.append([B_ADMIN])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
@@ -1044,7 +1058,7 @@ def control_menu():
 
 
 def can_access(uid, bot):
-    return bool(bot) and (bot["owner_id"] == uid or uid == ADMIN_ID)
+    return bool(bot) and (bot["owner_id"] == uid or is_admin(uid))
 
 
 def _btn(text, data):
@@ -1119,7 +1133,7 @@ async def tg_gate(update: Update, ctx):
 
 async def cmd_start(update: Update, ctx):
     uid = update.effective_user.id
-    extra = "\n👑 Siz adminsiz: <b>ADMIN PANEL</b> tugmasi mavjud." if uid == ADMIN_ID else ""
+    extra = "\n👑 Siz adminsiz: <b>ADMIN PANEL</b> tugmasi mavjud." if is_admin(uid) else ""
     await update.message.reply_text(
         f"👋 Assalomu alaykum, <b>{esc(update.effective_user.first_name or '')}</b>!\n\n"
         f"<b>{BRAND}-AFK-BOT</b> ga xush kelibsiz. Bu yerda Minecraft Java serveringiz uchun AFK bot "
@@ -1134,7 +1148,7 @@ async def show_menu(update: Update, ctx):
 # ---- bot yaratish suhbati
 async def nb_start(update: Update, ctx):
     uid = update.effective_user.id
-    if uid != ADMIN_ID and count_bots(uid) >= MAX_BOTS_PER_USER:
+    if not is_admin(uid) and count_bots(uid) >= MAX_BOTS_PER_USER:
         await update.message.reply_text(f"Siz maksimal {MAX_BOTS_PER_USER} ta bot yaratishingiz mumkin. "
                                         f"Keraksiz botni o'chiring.", reply_markup=main_menu(uid))
         return ConversationHandler.END
@@ -1193,13 +1207,13 @@ async def nb_ver(update: Update, ctx):
     nb["version"] = t
     _, ok, msg = compat(t)
     uid = update.effective_user.id
-    if ok is False and uid != ADMIN_ID:
+    if ok is False and not is_admin(uid):
         ctx.user_data.pop("nb", None)
         await update.message.reply_text(f"{msg}\n\n❌ Bu versiyada bot o'yinga kira olmaydi, shuning uchun bot yaratilmadi "
                                         f"va to'lov olinmadi.", reply_markup=main_menu(uid))
         return ConversationHandler.END
     warn = f"\n\n{esc(msg)}" if ok is False else ""
-    if uid != ADMIN_ID:
+    if not is_admin(uid):
         warn += (f"\n\n💰 Narx: <b>{fmt_money(BOT_PRICE)}</b> / {BOT_DAYS} kun\n"
                  f"💳 Balansingiz: <b>{fmt_money(get_balance(uid))}</b>")
     await update.message.reply_text(
@@ -1219,7 +1233,7 @@ async def nb_confirm(update: Update, ctx):
     if err:
         await update.message.reply_text(f"❌ {err}", reply_markup=main_menu(uid))
         return ConversationHandler.END
-    free = uid == ADMIN_ID
+    free = is_admin(uid)
     topup = InlineKeyboardMarkup([[_btn("➕ Balansni to'ldirish", "bal:top")]])
     if not free:
         bal = get_balance(uid)
@@ -1539,8 +1553,9 @@ def pay_prompt(bid, expired=False):
 
 def billing_tick():
     """Muddati tugagan botlarni to'xtatadi va egasidan to'lov so'raydi (har 30 soniyada)."""
-    rows = db.all("SELECT * FROM bots WHERE owner_id!=? AND credit=0 AND expires_at IS NOT NULL "
-                  "AND expires_at<=? AND exp_notified=0", (ADMIN_ID, time.time()))
+    marks = ",".join("?" * len(ADMIN_IDS))
+    rows = db.all(f"SELECT * FROM bots WHERE owner_id NOT IN ({marks}) AND credit=0 AND expires_at IS NOT NULL "
+                  "AND expires_at<=? AND exp_notified=0", (*ADMIN_IDS, time.time()))
     for b in rows:
         if manager.is_running(b["id"]):
             manager.stop(b["id"])
@@ -1579,7 +1594,7 @@ async def on_renew(update: Update, ctx):
         await safe_edit(q, f"Bot to'xtab turadi. Qayta ishga tushirish uchun {fmt_money(BOT_PRICE)} to'lanadi "
                            f"(▶️ Botni ishga tushirish tugmasi orqali).")
         return
-    if uid != ADMIN_ID:
+    if not is_admin(uid):
         rc = db.execute_rc("UPDATE bots SET credit=1, exp_notified=0 WHERE id=? AND credit=0 "
                            "AND (expires_at IS NULL OR expires_at<=?)", (bid, time.time()))
         if not rc:
@@ -1604,7 +1619,7 @@ async def balance_menu(update: Update, ctx):
     uid = update.effective_user.id
     text = (f"💰 <b>Balans</b>\n\nBalansingiz: <b>{fmt_money(get_balance(uid))}</b>\n"
             f"🤖 1 ta bot: {fmt_money(BOT_PRICE)} / {BOT_DAYS} kun")
-    if uid == ADMIN_ID:
+    if is_admin(uid):
         text += "\n👑 Admin botlari bepul."
     await update.message.reply_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
         [[_btn("➕ Balansni to'ldirish", "bal:top")], [_btn("📜 To'lovlar tarixi", "bal:hist")]]))
@@ -1666,11 +1681,12 @@ async def send_payment_to_admin(bot, pid, chat_id=None):
     caption = (f"💳 <b>Yangi to'lov #{pid}</b>\n👤 {esc(pay['first_name'] or '-')} ({uname})\n"
                f"🆔 <code>{pay['user_id']}</code>\n💵 {fmt_money(pay['amount'])}")
     markup = InlineKeyboardMarkup([[_btn("✅ Tasdiqlash", f"pay:ok:{pid}"), _btn("❌ Rad etish", f"pay:rej:{pid}")]])
-    try:
-        sender = bot.send_photo if pay["kind"] == "photo" else bot.send_document
-        await sender(chat_id or ADMIN_ID, pay["file_id"], caption=caption, parse_mode="HTML", reply_markup=markup)
-    except Exception:
-        logger.exception("To'lovni adminga yuborib bo'lmadi")
+    sender = bot.send_photo if pay["kind"] == "photo" else bot.send_document
+    for target in ([chat_id] if chat_id else ADMIN_IDS):
+        try:
+            await sender(target, pay["file_id"], caption=caption, parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            logger.exception("To'lovni adminga yuborib bo'lmadi")
 
 
 async def receipt_handler(update: Update, ctx):
@@ -1698,7 +1714,7 @@ async def receipt_handler(update: Update, ctx):
 
 async def on_pay_admin(update: Update, ctx):
     q = update.callback_query
-    if q.from_user.id != ADMIN_ID:
+    if not is_admin(q.from_user.id):
         await q.answer("Faqat admin uchun.", show_alert=True)
         return
     try:
@@ -1735,7 +1751,7 @@ async def on_pay_admin(update: Update, ctx):
 
 
 async def cmd_addbalance(update: Update, ctx):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         return
     try:
         uid, amount = int(ctx.args[0]), int(ctx.args[1])
@@ -1761,7 +1777,7 @@ def admin_markup():
 
 
 async def admin_panel(update: Update, ctx):
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin(update.effective_user.id):
         await update.message.reply_text("Bu bo'lim faqat admin uchun.")
         return
     await update.message.reply_text("👑 <b>ADMIN PANEL</b>", parse_mode="HTML", reply_markup=admin_markup())
@@ -1769,7 +1785,7 @@ async def admin_panel(update: Update, ctx):
 
 async def on_admin(update: Update, ctx):
     q = update.callback_query
-    if q.from_user.id != ADMIN_ID:
+    if not is_admin(q.from_user.id):
         await q.answer("Faqat admin uchun.", show_alert=True)
         return
     parts = q.data.split(":")
@@ -1789,7 +1805,7 @@ async def on_admin(update: Update, ctx):
         rows = db.all("SELECT * FROM users ORDER BY created_at DESC LIMIT 20")
         kb = []
         for u in rows:
-            if u["tg_id"] == ADMIN_ID:
+            if is_admin(u["tg_id"]):
                 continue
             label = f"{'✅ Blokdan chiqarish' if u['banned'] else '🚫 Bloklash'}: {u['first_name'] or u['tg_id']}"
             kb.append([_btn(label[:60], f"adm:ban:{u['tg_id']}")])
@@ -1797,7 +1813,7 @@ async def on_admin(update: Update, ctx):
         await safe_edit(q, f"👥 <b>Foydalanuvchilar</b> (oxirgi {len(rows)} ta)", InlineKeyboardMarkup(kb))
     elif action == "ban" and len(parts) == 3:
         tid = int(parts[2])
-        if tid != ADMIN_ID:
+        if not is_admin(tid):
             u = db.one("SELECT banned FROM users WHERE tg_id=?", (tid,))
             if u:
                 db.execute("UPDATE users SET banned=? WHERE tg_id=?", (0 if u["banned"] else 1, tid))
@@ -1835,7 +1851,7 @@ async def on_admin(update: Update, ctx):
 
 async def bc_start(update: Update, ctx):
     q = update.callback_query
-    if q.from_user.id != ADMIN_ID:
+    if not is_admin(q.from_user.id):
         await q.answer("Faqat admin uchun.", show_alert=True)
         return ConversationHandler.END
     await q.answer()
@@ -1855,7 +1871,7 @@ async def bc_send(update: Update, ctx):
         except Exception:
             pass
         await asyncio.sleep(0.05)
-    await update.message.reply_text(f"✅ {sent}/{len(users)} ta foydalanuvchiga yuborildi.", reply_markup=main_menu(ADMIN_ID))
+    await update.message.reply_text(f"✅ {sent}/{len(users)} ta foydalanuvchiga yuborildi.", reply_markup=main_menu(update.effective_user.id))
     return ConversationHandler.END
 
 
@@ -2039,7 +2055,7 @@ def bot_view(b):
             "version": b["version"], "status": status, "connected_since": info["connected_since"],
             "walk": bool(b["walk"]), "jump": bool(b["jump"]), "speed": b["speed"], "interval": b["move_interval"],
             "paused": info["paused"], "pos": info["pos"], "running": info["running"],
-            "free": b["owner_id"] == ADMIN_ID, "expires_at": b.get("expires_at"), "credit": b.get("credit", 0),
+            "free": is_admin(b["owner_id"]), "expires_at": b.get("expires_at"), "credit": b.get("credit", 0),
             "compat": compat(b["version"])[2]}
 
 
